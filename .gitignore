@@ -1,0 +1,72 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+dist/
+build/
+
+# Data (large files)
+data/
+output/
+
+# State & runtime
+state.json
+*.log
+
+# Sensitive
+push_config.json
+
+# IDE & tools
+.ruff_cache/
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Windows
+*.bat
+Thumbs.db
+
+# Temp files
+SM
+temp/
+tmp/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Development scratch scripts
+scripts/_*.py
+
+# Personal notes & daily logs
+*日报*.md
+*总结*.md
+*复盘*.md
+*工作总结*.md
+*完成总结*.md
+*工作总结*.md
+AI_CHAIN_REPORT_*.md
+architecture-gpt-round3-questions.md
+exposure-attribution-*.md
+holding_decay_report.md
+工程复盘*.md
+工程改动报告*.md
+今日总结*.md
+今晚完成总结*.md
+模型改进总框架.md
+系统框架_*.md
+day-summary-*.md
+GPT复盘分析*.md
+GPT_POLICY_PROMPT.md
+
+# Data dumps
+news_input.json
+news_temp.json
+policy_input.txt
+policy_replay_input.txt
+weekly_policy.txt
+weekly_policy_news.txt
+watchlist.txt
+watchlist_ai_chain.txt
+theme_config.json
