@@ -16,6 +16,7 @@ P5-C: 每天运行全链路，记录所有决策，不执行实盘交易。
   ENV          环境切换
   EXIT         退出信号
   ALLOCATION   仓位分配建议
+  POSITION     Position Function shadow 结果
 """
 
 from datetime import date, datetime
@@ -31,6 +32,7 @@ from src.winner_registry import WINNER_REGISTRY_PATH, compute_daily_stats, get_w
 from src.env_layer import ENV_PATH, get_current_env
 
 SHADOW_DIR = OUTPUT_DIR / "shadow"
+DAILY_DIR = OUTPUT_DIR / "daily"
 JOURNAL_PATH = SHADOW_DIR / "shadow_journal.jsonl"
 ACCOUNT = "real"
 
@@ -398,3 +400,323 @@ def get_shadow_summary(days: int = 7) -> dict:
         "exit_signals": len(exit_signals),
         "env_changes": len(env_changes),
     }
+
+
+# ═══════════════════════════════════════════════
+# Position Function shadow capture
+# ═══════════════════════════════════════════════
+
+def capture_position(
+    position_result,
+    factory_result: dict | None = None,
+    context: dict | None = None,
+):
+    """
+    Capture Position Function shadow output.
+
+    Writes 4 files:
+      output/daily/position_signal_YYYYMMDD.json  — main output
+      output/daily/position_diff_YYYYMMDD.json     — comparison with Factory
+      output/daily/production_audit_YYYYMMDD.json  — audit metadata
+      output/daily/position_report_YYYYMMDD.md     — human-readable report
+
+    Also logs POSITION event to shadow journal.
+
+    Args:
+        position_result: PositionProductionResult from production_position_engine
+        factory_result: Factory select_result dict for diff comparison
+        context: Optional context dict (risk_state, operating_mode, etc.)
+    """
+    init_shadow_dir()
+    DAILY_DIR.mkdir(parents=True, exist_ok=True)
+
+    context = context or {}
+
+    pos_dict = _position_result_to_dict(position_result)
+    trade_date = str(pos_dict.get("trade_date", date.today()))
+    today_str = trade_date.replace("-", "")
+
+    # ═══════════════════════════════════════════
+    # 1. position_signal_YYYYMMDD.json
+    # ═══════════════════════════════════════════
+    signal_path = DAILY_DIR / f"position_signal_{today_str}.json"
+    signal_data = {
+        "date": today_str,
+        "generated_at": datetime.now().isoformat(),
+        "engine": pos_dict.get("engine", "position_function"),
+        "mode": pos_dict.get("mode", "shadow"),
+        "production_allowed": pos_dict.get("production_allowed", False),
+        "industry_map_hash": pos_dict.get("industry_map_hash", ""),
+        "universe_hash": pos_dict.get("universe_hash", ""),
+        "pit_mode": pos_dict.get("pit_mode", "rolling"),
+        "max_positions": pos_dict.get("max_positions", 10),
+        "selected": pos_dict.get("selected", []),
+        "target_positions": pos_dict.get("target_positions", []),
+        "orders": pos_dict.get("orders", []),
+        "score_breakdown": pos_dict.get("score_breakdown", {}),
+        "audit_flags": pos_dict.get("audit_flags", []),
+        "gate_checks": pos_dict.get("gate_checks", {}),
+    }
+    signal_path.write_text(
+        json.dumps(signal_data, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    logger.info(f"Position signal: {signal_path}")
+
+    # ═══════════════════════════════════════════
+    # 2. position_diff_YYYYMMDD.json
+    # ═══════════════════════════════════════════
+    diff = _compute_factory_diff(pos_dict, factory_result)
+    diff_path = DAILY_DIR / f"position_diff_{today_str}.json"
+    diff_path.write_text(
+        json.dumps(diff, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    logger.info(f"Position diff: {diff_path}  overlap={diff.get('overlap_ratio', 0):.0%}")
+
+    # ═══════════════════════════════════════════
+    # 3. production_audit_YYYYMMDD.json
+    # ═══════════════════════════════════════════
+    audit = _build_production_audit(position_result, context)
+    audit_path = DAILY_DIR / f"production_audit_{today_str}.json"
+    audit_path.write_text(
+        json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    logger.info(f"Production audit: {audit_path}")
+
+    # ═══════════════════════════════════════════
+    # 4. position_report_YYYYMMDD.md
+    # ═══════════════════════════════════════════
+    report = _generate_position_report(pos_dict, diff, audit)
+    report_path = DAILY_DIR / f"position_report_{today_str}.md"
+    report_path.write_text(report, encoding="utf-8")
+    logger.info(f"Position report: {report_path}")
+
+    # ═══════════════════════════════════════════
+    # 5. Shadow journal event
+    # ═══════════════════════════════════════════
+    log_event("POSITION", {
+        "engine": pos_dict.get("engine", ""),
+        "mode": pos_dict.get("mode", ""),
+        "candidate_count": pos_dict.get("candidate_count", 0),
+        "selected_count": len(pos_dict.get("selected", [])),
+        "order_count": len(pos_dict.get("orders", [])),
+        "overlap_ratio": diff.get("overlap_ratio", 0),
+        "consistency": pos_dict.get("consistency_check", {}),
+        "audit_flags": pos_dict.get("audit_flags", []),
+    })
+
+    return {
+        "signal_path": str(signal_path),
+        "diff_path": str(diff_path),
+        "audit_path": str(audit_path),
+        "report_path": str(report_path),
+        "overlap_ratio": diff.get("overlap_ratio", 0),
+    }
+
+
+# ═══════════════════════════════════════════════
+# Helpers
+# ═══════════════════════════════════════════════
+
+def _position_result_to_dict(pr) -> dict:
+    """Normalize PositionProductionResult (or dict) to plain dict."""
+    if hasattr(pr, '__dataclass_fields__'):
+        # It's a PositionProductionResult dataclass
+        d = {}
+        for field_name in pr.__dataclass_fields__:
+            val = getattr(pr, field_name)
+            if hasattr(val, '__dataclass_fields__'):
+                val = _position_result_to_dict(val)
+            d[field_name] = val
+        return d
+    if isinstance(pr, dict):
+        return pr
+    return {}
+
+
+def _compute_factory_diff(pos_dict: dict, factory_result: dict | None) -> dict:
+    """Compare Position Function output with Factory v3 output."""
+    if not factory_result:
+        return {
+            "status": "no_factory_reference",
+            "overlap_ratio": 0,
+            "position_selected": [],
+            "factory_selected": [],
+            "overlap": [],
+            "added": [],
+            "removed": [],
+            "weight_changes": [],
+        }
+
+    pos_codes = {s.get("code", ""): s for s in pos_dict.get("selected", [])}
+    fac_selections = factory_result.get("selections", [])
+    # Compare like-for-like top N.  Comparing Position's subset with the full
+    # input pool makes overlap tautologically 100%.
+    comparable_factory = fac_selections[:len(pos_codes)]
+    fac_codes = {s.get("code", ""): s for s in comparable_factory}
+
+    overlap_codes = set(pos_codes.keys()) & set(fac_codes.keys())
+    added_codes = set(pos_codes.keys()) - set(fac_codes.keys())
+    removed_codes = set(fac_codes.keys()) - set(pos_codes.keys())
+
+    overlap_ratio = len(overlap_codes) / max(len(pos_codes), 1) if pos_codes else 0
+
+    weight_changes = []
+    for code in overlap_codes:
+        pw = pos_codes[code].get("target_weight", 0)
+        fw = 0  # Factory doesn't specify target weights in the same way
+        weight_changes.append({
+            "code": code,
+            "name": pos_codes[code].get("name", ""),
+            "position_weight": pw,
+            "factory_weight": fw,
+        })
+
+    return {
+        "status": "ok",
+        "overlap_ratio": round(overlap_ratio, 3),
+        "position_selected": sorted(pos_codes.keys()),
+        "factory_selected": sorted(fac_codes.keys()),
+        "overlap": sorted(overlap_codes),
+        "added": sorted(added_codes),
+        "removed": sorted(removed_codes),
+        "weight_changes": sorted(weight_changes, key=lambda w: -w["position_weight"]),
+        "position_count": len(pos_codes),
+        "factory_count": len(fac_codes),
+        "factory_pool_count": len(fac_selections),
+    }
+
+
+def _build_production_audit(position_result, context: dict) -> dict:
+    """Build production audit metadata."""
+    pos_dict = _position_result_to_dict(position_result)
+
+    return {
+        "date": pos_dict.get("trade_date", str(date.today())),
+        "engine": pos_dict.get("engine", "position_function"),
+        "engine_version": pos_dict.get("engine_version", ""),
+        "mode": pos_dict.get("mode", "shadow"),
+        "production_allowed": pos_dict.get("production_allowed", False),
+        "industry_map_hash": pos_dict.get("industry_map_hash", ""),
+        "universe_hash": pos_dict.get("universe_hash", ""),
+        "pit_mode": pos_dict.get("pit_mode", "rolling"),
+        "max_positions": pos_dict.get("max_positions", 10),
+        "data_quality": {
+            "frozen_map_ok": pos_dict.get("gate_checks", {}).get("frozen_map") == "PASS",
+            "universe_hash": pos_dict.get("universe_hash", ""),
+        },
+        "risk_mode": context.get("risk_state", "NORMAL"),
+        "operating_mode": context.get("operating_mode", "full"),
+        "max_positions_check": pos_dict.get("gate_checks", {}).get("slots", "CHECK"),
+        "coverage_check": pos_dict.get("gate_checks", {}).get("factory_coverage", "CHECK"),
+        "candidate_source_check": pos_dict.get("gate_checks", {}).get("candidate_source", "CHECK"),
+        "lifecycle_check": pos_dict.get("gate_checks", {}).get("lifecycle", "CHECK"),
+        "cash_check": pos_dict.get("gate_checks", {}).get("cash", "UNKNOWN"),
+        "candidate_count": pos_dict.get("candidate_count", 0),
+        "selected_count": len(pos_dict.get("selected", [])),
+        "consistency": pos_dict.get("consistency_check", {}),
+        "audit_flags": pos_dict.get("audit_flags", []),
+        "gate_checks": pos_dict.get("gate_checks", {}),
+    }
+
+
+def _generate_position_report(
+    pos_dict: dict,
+    diff: dict,
+    audit: dict,
+) -> str:
+    """Generate human-readable Markdown report."""
+    today_str = pos_dict.get("trade_date", str(date.today()))
+    mode = pos_dict.get("mode", "shadow")
+    engine = pos_dict.get("engine", "position_function")
+    selected = pos_dict.get("selected", [])
+    orders = pos_dict.get("orders", [])
+    audit_flags = pos_dict.get("audit_flags", [])
+    score_bd = pos_dict.get("score_breakdown", {})
+
+    lines = [
+        f"# 每日生产建议 — {today_str}",
+        "",
+        f"- **当前模式**: {mode.upper()}",
+        f"- **生产许可**: {'✅ YES' if pos_dict.get('production_allowed') else '❌ NO'}",
+        f"- **引擎**: {engine}",
+        f"- **行业映射**: {'✅ PASS' if audit.get('data_quality', {}).get('frozen_map_ok') else '❌ FAIL'}",
+        f"- **PIT**: ✅ rolling",
+        f"- **最大持仓**: {'✅ PASS' if audit.get('max_positions_check') == 'PASS' else '⚠️ CHECK'}",
+        f"- **Factory覆盖**: {audit.get('coverage_check', 'CHECK')}",
+        f"- **候选来源**: {audit.get('candidate_source_check', 'CHECK')}",
+        f"- **持仓生命周期**: {audit.get('lifecycle_check', 'CHECK')}",
+        f"- **现金可执行性**: {audit.get('cash_check', 'UNKNOWN')}",
+        f"- **候选数**: {pos_dict.get('candidate_count', 0)} | **选中**: {len(selected)}",
+        "",
+    ]
+
+    # Score breakdown
+    if score_bd:
+        lines.append("## 评分概览")
+        lines.append("")
+        lines.append(f"- 风险状态: **{score_bd.get('risk_state', 'NORMAL')}**")
+        lines.append(f"- 真工厂: {score_bd.get('genuine_factory_count', 0)} | "
+                    f"受精卵: {score_bd.get('fertilized_egg_count', 0)}")
+        lines.append(f"- 慢热均分: {score_bd.get('slow_burn_avg', 0)}")
+        lines.append(f"- 阶段分布: {score_bd.get('stage_distribution', {})}")
+        unk_exp = score_bd.get('unknown_exposure', 0)
+        unk_cnt = score_bd.get('unknown_selected_count', 0)
+        if unk_cnt > 0:
+            lines.append(f"- ⚠️ UNKNOWN 暴露: {unk_exp:.1%} ({unk_cnt}只)")
+        lines.append("")
+
+    # Buy orders
+    buy_orders = [o for o in orders if o.get("action") in ("BUY", "INCREASE")]
+    if buy_orders:
+        lines.append("## 建议买入")
+        lines.append("")
+        lines.append("| 代码 | 名称 | 行业 | 工厂阶段 | 目标仓位 | 原因 |")
+        lines.append("|------|------|------|----------|----------|------|")
+        for o in buy_orders:
+            s = next((s for s in selected if s.get("code") == o.get("code")), {})
+            lines.append(
+                f"| {o['code']} | {o.get('name', '')} | {s.get('industry', '')} | "
+                f"{s.get('factory_stage', '')} | {o['target_weight']:.1%} | "
+                f"{s.get('rationale', o.get('reason', ''))[:60]} |"
+            )
+        lines.append("")
+
+    # Sell orders
+    sell_orders = [o for o in orders if o.get("action") in ("SELL", "REDUCE")]
+    if sell_orders:
+        lines.append("## 建议卖出/减仓")
+        lines.append("")
+        lines.append("| 代码 | 名称 | 操作 | 原因 |")
+        lines.append("|------|------|------|------|")
+        for o in sell_orders:
+            lines.append(
+                f"| {o['code']} | {o.get('name', '')} | {o['action']} | {o.get('reason', '')} |"
+            )
+        lines.append("")
+
+    # Diff with Factory
+    lines.append("## 与 Factory v3 差异")
+    lines.append("")
+    lines.append(f"- 重合: {len(diff.get('overlap', []))}/{len(selected)} "
+                f"({diff.get('overlap_ratio', 0):.0%})")
+    if diff.get("added"):
+        lines.append(f"- Position 新增: {', '.join(diff['added'][:5])}")
+    if diff.get("removed"):
+        lines.append(f"- Position 未选 (Factory保留): {', '.join(diff['removed'][:5])}")
+    lines.append("")
+
+    # Audit flags
+    if audit_flags:
+        lines.append("## 审计标记")
+        lines.append("")
+        for f in audit_flags:
+            lines.append(f"- `{f}`")
+        lines.append("")
+
+    # Footer
+    lines.extend([
+        "---",
+        f"*Generated by {engine} in {mode} mode at {datetime.now().isoformat()}*",
+    ])
+
+    return "\n".join(lines)

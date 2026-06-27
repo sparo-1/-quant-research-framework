@@ -7,7 +7,9 @@
   2. AI产业链技术预警 (56只)
   3. 仓位日报
   4. 行业轮动排名
-  5. 多因子选股打分
+  5. 多因子选股打分 (Factory candidate pool)
+  5p. Position Function Shadow (scoring/sizing, 不交易)
+  5g. Shadow Mode (全链路记账)
   6. 退出系统 + Regime分类 + State同步 -> 日报
 
 用法:
@@ -1119,9 +1121,16 @@ def main():
         logger.info("[1.5] 跳过盘中实时行情 (--intraday 启用)")
     _step_end("1.5_intraday")
 
-    # Step 2: AI产业链预警
+    # Step 2: AI产业链预警（V7: degraded/emergency 模式下跳过）
     _step_start("2_ai_chain_alert")
-    ai_result = step_ai_chain_alert()
+    from src.degraded_mode import get_mode_behaviors, assess_operating_mode
+    _op_mode, _ = assess_operating_mode()
+    _behaviors = get_mode_behaviors(_op_mode)
+    if _behaviors.get("ai_chain"):
+        ai_result = step_ai_chain_alert()
+    else:
+        logger.info(f"  AI chain SKIPPED (operating mode: {_op_mode})")
+        ai_result = {"alerts": [], "paper": {}, "summary": {"stock_count": 0}}
     _step_end("2_ai_chain_alert")
 
     orange_count = sum(1 for a in ai_result.get("alerts", []) if a["level"] == "orange")
@@ -1207,18 +1216,6 @@ def main():
         logger.warning(f"  EnvLayer: {e}")
     _step_end("3f_env_layer")
 
-    # Step 3g: Shadow Mode — 记账不交易，验证全链路
-    _step_start("3g_shadow_mode")
-    try:
-        from src.shadow_mode import run_shadow_capture
-        run_shadow_capture(
-            select_result=select_result,
-            position_result=position_result,
-        )
-    except Exception as e:
-        logger.warning(f"  Shadow: {e}")
-    _step_end("3g_shadow_mode")
-
     # Step 4: 行业轮动
     _step_start("4_industry_ranking")
     industry_result = step_industry_ranking()
@@ -1228,6 +1225,249 @@ def main():
     _step_start("5_stock_selection")
     select_result = step_stock_selection()
     _step_end("5_stock_selection")
+
+    # Step 5p: Position Function Shadow — Factory candidates → Position scoring/sizing
+    # (inserted after Step 5, before Step 5g; shadow mode only, no real trading)
+    _step_start("5p_position_shadow")
+    try:
+        from src.production_position_engine import (
+            run_position_production, validate_frozen_industry_map,
+            build_factory_candidate_pool, is_genuine_factory_signal,
+        )
+        from src.shadow_mode import capture_position
+        from src.cache_manager import CacheManager
+        from src.config import DATA_DIR
+
+        # ── Frozen map validation ──
+        cm = CacheManager(DATA_DIR)
+        active_codes = set()
+        daily_root = DATA_DIR / "daily"
+        if daily_root.exists():
+            for subdir in daily_root.iterdir():
+                if not subdir.is_dir() or subdir.name == "idx":
+                    continue
+                for f in subdir.iterdir():
+                    code = f.stem.split("_")[0] if "_" in f.stem else f.stem[:6]
+                    if code.isdigit() and len(code) == 6:
+                        active_codes.add(code)
+
+        map_val = validate_frozen_industry_map(active_universe=active_codes)
+        if not map_val["passed"]:
+            logger.error(f"  Position Shadow ABORTED: frozen map validation failed")
+            logger.error(f"  Errors: {map_val['errors']}")
+        else:
+            logger.info(
+                f"  Frozen map: hash={map_val['actual_hash'][:16]}... "
+                f"industries={map_val['industry_count']} "
+                f"coverage={map_val['daily_coverage']:.2%}"
+            )
+
+            # ── Industry map (use frozen map, not legacy) ──
+            industry_map = {}
+            try:
+                frozen_df = pd.read_parquet(DATA_DIR / "static" / "industry_map_sw_l1_frozen.parquet")
+                for _, row in frozen_df.iterrows():
+                    code = str(row['stock_code']).zfill(6)
+                    industry_map[code] = row['industry']
+            except Exception as e:
+                raise RuntimeError(f"Frozen industry map reload failed: {e}") from e
+
+            # ── Factory signals (rolling PIT) ──
+            factory_signals = {}
+            signal_month = None
+            signal_history = pd.DataFrame()
+            lifecycle_df = pd.DataFrame()
+            try:
+                from src.factory_detector import (
+                    build_pit_signal_maps, get_available_signal_month,
+                )
+                lifecycle_path = DATA_DIR / "winner_lifecycle.parquet"
+                if lifecycle_path.exists():
+                    lifecycle_df = pd.read_parquet(lifecycle_path)
+                    lifecycle_df.index = pd.to_datetime(lifecycle_df.index)
+                    # Use frozen map for code→industry (not legacy get_industry_mapping)
+                    lifecycle_df['ind'] = lifecycle_df['code'].map(industry_map).fillna('?')
+                    state_map, signal_available, signal_history = build_pit_signal_maps(
+                        lifecycle_df, industry_map
+                    )
+                    signal_month = get_available_signal_month(
+                        pd.Timestamp(date.today()), signal_available
+                    )
+                    factory_signals = state_map.get(signal_month, {}) if signal_month else {}
+                    logger.info(f"  Factory signals: {len(factory_signals)} industries "
+                                f"(month={signal_month})")
+                else:
+                    logger.warning("  winner_lifecycle.parquet not found, using defaults")
+            except Exception as e:
+                logger.warning(f"  Factory signals skipped: {e}")
+
+            # ── Build the real Factory PIT candidate universe ──
+            market_data = {}
+            candidate_codes = []
+            if not lifecycle_df.empty and "winner_flag" in lifecycle_df.columns:
+                cutoff = pd.Timestamp(date.today())
+                ages = (cutoff - lifecycle_df.index).days
+                winner_rows = lifecycle_df[
+                    (lifecycle_df.index <= cutoff)
+                    & (lifecycle_df.index >= cutoff - pd.Timedelta(days=90))
+                    & (ages >= 14)
+                    & (lifecycle_df["winner_flag"] == "WINNER")
+                ]
+                candidate_codes = sorted(
+                    set(winner_rows["code"].astype(str).str.zfill(6).tolist())
+                )
+            candidate_codes = sorted(set(candidate_codes).union({
+                s.get("code", "") for s in position_result.get("stocks", []) if s.get("code")
+            }))
+            for code in candidate_codes:
+                df = cm.read_daily(code)
+                if df is not None and not df.empty and len(df) > 60:
+                    market_data[code] = df.sort_index()
+
+            factory_candidates = build_factory_candidate_pool(
+                trade_date=date.today(),
+                lifecycle_df=lifecycle_df,
+                market_data=market_data,
+                industry_map=industry_map,
+                factory_signals=factory_signals,
+                signal_history=signal_history,
+                signal_month=signal_month or "",
+                stock_names={
+                    s.get("code", ""): s.get("name", "")
+                    for s in select_result.get("selections", [])
+                },
+                max_candidates=30,
+            )
+            logger.info(
+                f"  Factory PIT pool: {len(factory_candidates)} candidates "
+                f"from {len(candidate_codes)} lagged WINNER codes"
+            )
+
+            # ── Current positions ──
+            current_positions = []
+            registry_df = pd.DataFrame()
+            try:
+                from src.position_registry import read_registry
+                registry_df = read_registry(end_date=date.today())
+                if registry_df.index.name == "date":
+                    registry_df = registry_df.reset_index()
+                if not registry_df.empty:
+                    registry_df["date"] = pd.to_datetime(registry_df["date"])
+            except Exception as e:
+                logger.warning(f"  Position lifecycle unavailable: {e}")
+            for s in position_result.get("stocks", []):
+                code = s.get("code", "")
+                if code:
+                    lifecycle = {}
+                    if not registry_df.empty:
+                        code_hist = registry_df[registry_df["code"] == code].sort_values("date")
+                        if not code_hist.empty:
+                            latest = code_hist.iloc[-1]
+                            lifecycle = {
+                                "holding_days": int(latest.get("holding_days", 0) or 0),
+                                "cum_return": float(latest.get("cum_return", 0) or 0),
+                                "winner_flag": latest.get("winner_flag", "NEUTRAL"),
+                                "exit_signal": latest.get("exit_signal", "")
+                                if pd.notna(latest.get("exit_signal", "")) else "",
+                            }
+                            if lifecycle["holding_days"] >= 60:
+                                d60_idx = (code_hist["holding_days"] - 60).abs().idxmin()
+                                lifecycle["d60_return"] = float(
+                                    code_hist.loc[d60_idx].get("cum_return", lifecycle["cum_return"])
+                                )
+                                around = code_hist[
+                                    code_hist["holding_days"].between(50, 70)
+                                ]
+                                if len(around) >= 2:
+                                    lifecycle["d60_slope"] = float(
+                                        around.iloc[-1]["cum_return"] - around.iloc[0]["cum_return"]
+                                    )
+                    current_positions.append({
+                        "code": code,
+                        "name": s.get("name", ""),
+                        "shares": s.get("shares", 0),
+                        "current_price": s.get("close", s.get("current_price", 0)),
+                        "market_value": s.get("market_value",
+                            s.get("shares", 0) * s.get("close", 0)),
+                        "industry": industry_map.get(code, ""),
+                        "is_genuine_factory": is_genuine_factory_signal(
+                            signal_history,
+                            industry_map.get(code, ""),
+                            signal_month or "",
+                        ),
+                        **lifecycle,
+                    })
+
+            # ── Risk state ──
+            risk_state = "NORMAL"
+            try:
+                from src.env_layer import get_current_env
+                env = get_current_env()
+                risk_state = env.get("env_state", "NORMAL")
+            except Exception:
+                pass
+
+            # ── Run Position Production ──
+            account_cash = position_result.get("cash")
+            holdings_value = sum(p.get("market_value", 0) for p in current_positions)
+            total_equity = holdings_value + (account_cash or 0)
+            if total_equity <= 0:
+                total_equity = 1_000_000
+
+            pos_result = run_position_production(
+                trade_date=date.today(),
+                factory_candidates=factory_candidates,
+                current_positions=current_positions,
+                cash=account_cash,
+                total_equity=total_equity,
+                risk_state=risk_state,
+                market_data=market_data,
+                industry_map=industry_map,
+                factory_signals=factory_signals,
+                mode="shadow",
+            )
+
+            # ── Capture to shadow ──
+            op_mode_str = "full"
+            try:
+                op_mode_str = str(_op_mode)
+            except NameError:
+                pass
+            capture_position(
+                position_result=pos_result,
+                factory_result={
+                    "selections": factory_candidates,
+                    "source": "factory_v3_pit_winner_gate",
+                },
+                context={
+                    "risk_state": risk_state,
+                    "operating_mode": op_mode_str,
+                },
+            )
+
+            logger.info(
+                f"  Position Shadow: {pos_result.candidate_count} candidates → "
+                f"{len(pos_result.selected)} selected, "
+                f"{len(pos_result.orders)} orders"
+            )
+    except Exception as e:
+        logger.warning(f"  Position Shadow: {e}")
+        import traceback
+        logger.debug(traceback.format_exc())
+    _step_end("5p_position_shadow")
+
+    # Step 5g: Shadow Mode — 记账不交易，验证全链路
+    # (moved after Step 5 because it needs select_result)
+    _step_start("5g_shadow_mode")
+    try:
+        from src.shadow_mode import run_shadow_capture
+        run_shadow_capture(
+            select_result=select_result,
+            position_result=position_result,
+        )
+    except Exception as e:
+        logger.warning(f"  Shadow: {e}")
+    _step_end("5g_shadow_mode")
 
     # ── P0+P1 审计：填充 + 落盘 ──
     try:
@@ -1267,9 +1507,9 @@ def main():
     pool_codes = list(set(pool_codes))
 
     integrity = check_data_integrity(pool_codes, max_jump_pct=20.0)
-    c = integrity["checks"]
-    logger.info(f"数据完整性: missing={c['missing_ratio']:.0%}({c['missing_count']}/{c['total_codes']}) "
-                f"gap={c['max_gap_days']}d avg={c['avg_gap_days']}d jumps={c['price_jumps']}")
+    c = integrity.get("checks", {})
+    logger.info(f"数据完整性: missing={c.get('missing_ratio', 1.0):.0%}({c.get('missing_count', '?')}/{c.get('total_codes', len(pool_codes))}) "
+                f"gap={c.get('max_gap_days', '?')}d avg={c.get('avg_gap_days', '?')}d jumps={c.get('price_jumps', '?')}")
     if not integrity["passed"]:
         for w in integrity["warnings"]:
             logger.error(f"数据校验失败: {w}")
