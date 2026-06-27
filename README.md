@@ -10,6 +10,13 @@
 
 本项目展示的是**研究能力、数据分析能力和工程能力**，不构成投资建议。
 
+### 当前运行状态（2026-06-28）
+
+- **Position Function Shadow 已接入**：使用 Factory PIT × WINNER 候选池，覆盖 D60、Winner、Trust Zone、动态止损与行业集中度审计。
+- **生产/回测一致性通过**：2026-06-26 严格 Top 10 达到 10/10，目标权重零偏差。
+- **真实交易仍关闭**：Factory 信号覆盖为 21/25，且账户现金尚未接入；硬门禁会拒绝 Production，仅允许 Shadow 记录建议。
+- **安全边界**：未进入当日入场池的存量持仓不会自动卖出，退出必须由持仓生命周期、动态止损或 Factory 衰退信号触发。
+
 ---
 
 ## 核心功能
@@ -19,6 +26,7 @@
 - **风险管理模块** — 分级止损、持仓相关性监控、回撤预警等风险控制工具
 - **行业轮动分析** — 行业层面的生命周期研究，跟踪行业从起步到衰退的完整过程
 - **策略回测引擎** — 支持2013-2026年历史数据研究与样本外验证
+- **Position Function** — Factory PIT候选、存量持仓生命周期、动态仓位与生产门禁的统一适配层
 - **多数据源支持** — 整合AKShare、东方财富、同花顺iFinD、新浪等多个数据源，具备自动降级能力
 
 ---
@@ -122,6 +130,9 @@ quant-research-framework/
 │   ├── regime_classifier.py
 │   ├── exit_system.py      # 风险监控
 │   ├── factory_detector.py # 行业生命周期分析
+│   ├── position_function.py
+│   ├── production_position_engine.py
+│   ├── shadow_mode.py      # 只记录、不交易的生产影子层
 │   └── data_sources.py     # 多源数据层
 ├── scripts/                # 研究脚本
 │   ├── daily_workflow.py   # 每日研究流程
@@ -139,8 +150,8 @@ quant-research-framework/
 
 ```bash
 # 克隆并安装依赖
-git clone https://github.com/YOUR_USERNAME/quant-research-framework.git
-cd quant-research-framework
+git clone https://github.com/sparo-1/-quant-research-framework.git
+cd -- -quant-research-framework
 pip install -r requirements.txt
 
 # 下载历史数据

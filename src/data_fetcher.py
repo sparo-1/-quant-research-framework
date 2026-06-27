@@ -1,4 +1,4 @@
-"""
+﻿"""
 数据获取模块 v3 — 多源池 + Parquet缓存 + 熔断容错
 
 所有对外接口保持兼容，内部通过 SourcePool 实现多源自动切换。
@@ -6,6 +6,9 @@ CSV → Parquet 缓存自动迁移，零配置。
 """
 
 import time
+import hashlib
+import json
+import os
 from pathlib import Path
 
 import socket
@@ -634,7 +637,7 @@ def download_valuation_batch(stock_codes: list[str]) -> dict[str, pd.DataFrame]:
 
 INDUSTRY_DIR = DATA_DIR / "industry"
 
-def get_industry_mapping(force: bool = False) -> dict[str, str]:
+def _get_industry_mapping_legacy(force: bool = False) -> dict[str, str]:
     """获取股票→申万行业映射"""
     cache_file = INDUSTRY_DIR / "industry_map.csv"
     if cache_file.exists() and not force:
@@ -678,3 +681,102 @@ def get_industry_mapping(force: bool = False) -> dict[str, str]:
         return dict(zip(df["stock_code"], df["industry"]))
     logger.error("行业分类完全失败")
     return {}
+
+
+# Production guard for industry mapping.
+# Factory-style models depend on this map, so low-quality maps must be loud
+# and optionally fail-fast in audit/production runs.
+INDUSTRY_QUARANTINE_DIR = INDUSTRY_DIR / "quarantine"
+STATIC_INDUSTRY_MAP = DATA_DIR / "static" / "industry_map_sw_l1_frozen.parquet"
+MIN_PRODUCTION_INDUSTRIES = 25
+
+
+def _normalize_industry_map_df(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    if "stock_code" not in out.columns or "industry" not in out.columns:
+        raise ValueError("industry_map requires stock_code and industry columns")
+    out["stock_code"] = out["stock_code"].astype(str).str.extract(r"(\d{6})", expand=False)
+    out["industry"] = out["industry"].astype(str).str.strip()
+    out = out.dropna(subset=["stock_code", "industry"])
+    out = out[(out["stock_code"].str.len() == 6) & (out["industry"] != "")]
+    return out.drop_duplicates("stock_code", keep="last")
+
+
+def industry_map_quality(df: pd.DataFrame) -> dict:
+    clean = _normalize_industry_map_df(df)
+    payload = "\n".join(
+        f"{r.stock_code},{r.industry}" for r in clean.sort_values("stock_code").itertuples()
+    )
+    return {
+        "total_tickers": int(clean["stock_code"].nunique()),
+        "industry_count": int(clean["industry"].nunique()),
+        "per_industry_count": clean["industry"].value_counts().sort_index().to_dict(),
+        "stock_code_examples": clean["stock_code"].head(10).tolist(),
+        "map_hash": hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16],
+    }
+
+
+def _quarantine_industry_map(df: pd.DataFrame, reason: str) -> None:
+    INDUSTRY_QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+    ts = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
+    clean = _normalize_industry_map_df(df)
+    csv_path = INDUSTRY_QUARANTINE_DIR / f"industry_map_{ts}.csv"
+    json_path = INDUSTRY_QUARANTINE_DIR / f"industry_map_{ts}.json"
+    clean.to_csv(csv_path, index=False, encoding="utf-8-sig")
+    meta = industry_map_quality(clean)
+    meta["reason"] = reason
+    json_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    logger.warning(f"Industry map quarantined: {csv_path} ({reason})")
+
+
+def get_industry_mapping(force: bool = False, strict: bool | None = None) -> dict[str, str]:
+    if strict is None:
+        strict = os.environ.get("STRICT_INDUSTRY_MAP", "").lower() in {"1", "true", "yes"}
+
+    if strict and STATIC_INDUSTRY_MAP.exists() and not force:
+        frozen = _normalize_industry_map_df(pd.read_parquet(STATIC_INDUSTRY_MAP))
+        q = industry_map_quality(frozen)
+        if q["industry_count"] < MIN_PRODUCTION_INDUSTRIES:
+            raise RuntimeError(
+                f"frozen industry map failed quality gate: "
+                f"{q['total_tickers']} stocks / {q['industry_count']} industries"
+            )
+        logger.info(
+            f"Frozen industry map: {q['total_tickers']} stocks, "
+            f"{q['industry_count']} industries, hash={q['map_hash']}"
+        )
+        return dict(zip(frozen["stock_code"], frozen["industry"]))
+
+    cache_file = INDUSTRY_DIR / "industry_map.csv"
+    before = None
+    if cache_file.exists():
+        before = _normalize_industry_map_df(pd.read_csv(cache_file, dtype=str))
+
+    mapping = _get_industry_mapping_legacy(force=force)
+    if not mapping:
+        if strict:
+            raise RuntimeError("industry map unavailable")
+        return mapping
+
+    current = pd.DataFrame({"stock_code": list(mapping.keys()), "industry": list(mapping.values())})
+    quality = industry_map_quality(current)
+    if quality["industry_count"] < MIN_PRODUCTION_INDUSTRIES:
+        msg = (
+            f"Low-quality industry map: {quality['total_tickers']} stocks / "
+            f"{quality['industry_count']} industries, hash={quality['map_hash']}"
+        )
+        logger.error(msg)
+        if force:
+            _quarantine_industry_map(current, msg)
+            if before is not None:
+                before.to_csv(cache_file, index=False, encoding="utf-8-sig")
+                logger.error("Restored previous industry_map.csv after failed force refresh")
+                mapping = dict(zip(before["stock_code"], before["industry"]))
+        if strict:
+            raise RuntimeError(msg)
+
+    logger.info(
+        f"Industry map final: {quality['total_tickers']} stocks, "
+        f"{quality['industry_count']} industries, hash={quality['map_hash']}"
+    )
+    return mapping

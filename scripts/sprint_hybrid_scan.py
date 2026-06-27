@@ -44,6 +44,7 @@ PRIORITY = {'601012','002460','300014','600760','603799','300017','300601',
             '300347','300604','600460','002463','002371','601127',
             '002821','300122','300661','600171'}
 
+df_cache = {}
 results = []
 for code in candidates:
     f = DAILY_DIR / code[:3] / f'{code}_2026.parquet'
@@ -110,7 +111,7 @@ for code in candidates:
     else:
         continue
 
-    # Score
+    # Score (original linear)
     factory_bonus = STAGE_WEIGHTS.get(fs,0)*30
     score = r5*90 + r10*40
     score += (vol_ratio-1)*15 if vol_ratio>1 else 0
@@ -123,9 +124,14 @@ for code in candidates:
     if code in PRIORITY: score += 15
 
     results.append({'code':code,'tier':tier,'score':round(score,1),'close':tc,
-                    'r5':r5,'r10':r10,'rsi6':rsi6,'ma20_dist':(tc/ma20-1)*100,
+                    'r5':r5,'r10':r10,'r30':r30,'rsi6':rsi6,'ma20_dist':(tc/ma20-1)*100,
                     'vol_ratio':vol_ratio,'chg':chg,'ind':ind,'factory':fs,
-                    'accel_flags':accel_flags})
+                    'accel_flags':accel_flags,'hit_20d':hit_20d})
+    df_cache[code] = df
+
+# ── Winner Engine Integration ──
+from src.winner_engine import scan_winners
+results = scan_winners(results, df_cache)
 
 results.sort(key=lambda x: (0 if x['tier']=='S' else 1 if x['tier']=='A' else 2, -x['score']))
 
@@ -138,29 +144,29 @@ tier_order = {'S':0,'A':1,'B':2,'C':3,'D':4}
 
 # ===== S层 (Sprint冲锋, 30%) =====
 s_tier = [r for r in results if r['tier']=='S']
-print('='*120)
-print(f'  🔴 S层 — WINNER + Factory + Acceleration (全A三层通过) — {len(s_tier)}只')
-print(f'  用于 Sprint 30% 冲锋仓位')
-print('='*120)
-print(f'{"Rk":<4} {"Code":<10} {"Name":<10} {"Score":>7} {"r5":>7} {"r10":>7} {"RSI":>4} {"MA20":>6} {"Vol":>5} {"Accel":>5} {"Ind":<8} {"Fty":<10}')
-print('─'*120)
+print('='*140)
+print(f'  🔴 S层 — WINNER + Factory + Acceleration — {len(s_tier)}只  |  Sprint 30% 冲锋')
+print('='*140)
+print(f'{"Rk":<4} {"Code":<10} {"Name":<8} {"Score":>6} {"Wnr":>5} {"Stage":<6} {"Pos":>4} {"r5":>7} {"r10":>7} {"RSI":>4} {"MA20":>5} {"Vol":>5} {"Ind":<8}')
+print('─'*140)
 for i, r in enumerate(s_tier):
     name = str(dfn.loc[r['code'],'name']) if dfn is not None and r['code'] in dfn.index else '?'
-    rsi_e = '🔴' if r['rsi6']>90 else '🟡' if r['rsi6']>75 else '🟢'
-    print(f'{i+1:<4} {r["code"]:<10} {name:<10} {r["score"]:>7.0f} {r["r5"]:>+6.1f}% {r["r10"]:>+6.1f}% {rsi_e}{r["rsi6"]:>4.0f} {r["ma20_dist"]:>+5.1f}% {r["vol_ratio"]:>4.1f}x {r["accel_flags"]:>5} {r["ind"]:<8} {r["factory"]:<10}')
+    rsi_e = 'R' if r['rsi6']>90 else 'Y' if r['rsi6']>75 else 'G'
+    stage_icon = {'LATE':'*','MID':'+','EARLY':'.','NONE':' '}.get(r.get('winner_stage','?'),'?')
+    print(f'{i+1:<4} {r["code"]:<10} {name:<8} {r["score"]:>6.0f} {r.get("winner_score",0):>5.2f} {stage_icon}{r.get("winner_stage","?"):<5} {r.get("position_multiplier",1.0):>4.1f}x {r["r5"]:>+6.1f}% {r["r10"]:>+6.1f}% {rsi_e}{r["rsi6"]:>4.0f} {r["ma20_dist"]:>+4.1f}% {r["vol_ratio"]:>4.1f}x {r["ind"]:<8}')
 
 # ===== A层 (Factory底仓, 70%) =====
 a_tier = [r for r in results if r['tier']=='A']
-print(f'\n{"="*120}')
-print(f'  🟠 A层 — WINNER + Factory (质量底仓) — {len(a_tier)}只')
-print(f'  用于 Sprint 70% 底仓仓位')
-print(f'{"="*120}')
-print(f'{"Rk":<4} {"Code":<10} {"Name":<10} {"Score":>7} {"r5":>7} {"r10":>7} {"RSI":>4} {"MA20":>6} {"Vol":>5} {"Ind":<8} {"Fty":<10}')
-print('─'*120)
+print(f'\n{"="*140}')
+print(f'  🟠 A层 — WINNER + Factory (质量底仓) — {len(a_tier)}只  |  Sprint 70% 底仓')
+print(f'{"="*140}')
+print(f'{"Rk":<4} {"Code":<10} {"Name":<8} {"Score":>6} {"Wnr":>5} {"Stage":<6} {"Pos":>4} {"r5":>7} {"r10":>7} {"RSI":>4} {"MA20":>5} {"Vol":>5} {"Ind":<8}')
+print('─'*140)
 for i, r in enumerate(a_tier):
     name = str(dfn.loc[r['code'],'name']) if dfn is not None and r['code'] in dfn.index else '?'
-    rsi_e = '🔴' if r['rsi6']>90 else '🟡' if r['rsi6']>75 else '🟢'
-    print(f'{i+1:<4} {r["code"]:<10} {name:<10} {r["score"]:>7.0f} {r["r5"]:>+6.1f}% {r["r10"]:>+6.1f}% {rsi_e}{r["rsi6"]:>4.0f} {r["ma20_dist"]:>+5.1f}% {r["vol_ratio"]:>4.1f}x {r["ind"]:<8} {r["factory"]:<10}')
+    rsi_e = 'R' if r['rsi6']>90 else 'Y' if r['rsi6']>75 else 'G'
+    stage_icon = {'LATE':'*','MID':'+','EARLY':'.','NONE':' '}.get(r.get('winner_stage','?'),'?')
+    print(f'{i+1:<4} {r["code"]:<10} {name:<8} {r["score"]:>6.0f} {r.get("winner_score",0):>5.2f} {stage_icon}{r.get("winner_stage","?"):<5} {r.get("position_multiplier",1.0):>4.1f}x {r["r5"]:>+6.1f}% {r["r10"]:>+6.1f}% {rsi_e}{r["rsi6"]:>4.0f} {r["ma20_dist"]:>+4.1f}% {r["vol_ratio"]:>4.1f}x {r["ind"]:<8}')
 
 # ===== 统计 =====
 print(f'\n{"="*120}')
@@ -168,16 +174,34 @@ print(f'  分层统计: S={len(s_tier)}只 | A={len(a_tier)}只 | B={sum(1 for r
 print(f'  总计: {len(results)}只')
 
 # Sprint current holdings mapping
-print(f'\n{"="*120}')
-print(f'  当前Sprint持仓分层归属:')
+print(f'\n{"="*140}')
+print(f'  当前Sprint持仓 Winner 诊断:')
 sprint_current = {'603688':'石英','000100':'TCL','300604':'长川','002916':'深南',
                   '688234':'天岳','688183':'生益','300623':'捷捷','300759':'康龙'}
 for code, name in sprint_current.items():
     found = [r for r in results if r['code']==code]
     if found:
         r = found[0]
-        print(f'  {code} {name}: Tier={r["tier"]} Score={r["score"]:.0f} RSI={r["rsi6"]:.0f}')
+        print(f'  {code} {name:<4}: Tier={r["tier"]}  Score={r["score"]:>6.0f}  '
+              f'Wnr={r.get("winner_score",0):.2f}  Stage={r.get("winner_stage","?"):<5}  '
+              f'Pos={r.get("position_multiplier",1.0):.1f}x  '
+              f'PLP={r.get("power_law_potential",0):.2f}  '
+              f'Profile={r.get("momentum_profile","?")}')
     else:
-        print(f'  {code} {name}: 被过滤(WINNER/Factory)')
+        print(f'  {code} {name:<4}: 被过滤(WINNER/Factory)')
+
+# ── Winner Summary ──
+late_count = sum(1 for r in results if r.get("winner_stage") == "LATE")
+mid_count = sum(1 for r in results if r.get("winner_stage") == "MID")
+early_count = sum(1 for r in results if r.get("winner_stage") == "EARLY")
+top5 = sorted(results, key=lambda x: -x.get("winner_score", 0))[:5]
+print(f'\n{"="*140}')
+print(f'  🏆 Winner 分布: LATE={late_count}  MID={mid_count}  EARLY={early_count}')
+print(f'  Top5 赢家:')
+for r in top5:
+    name = str(dfn.loc[r['code'],'name']) if dfn is not None and r['code'] in dfn.index else '?'
+    print(f'  {r["code"]} {name:<8}  Wnr={r.get("winner_score",0):.2f}  '
+          f'Stage={r.get("winner_stage","?"):<5}  Pos={r.get("position_multiplier",1.0):.1f}x  '
+          f'PLP={r.get("power_law_potential",0):.2f}')
 
 print()

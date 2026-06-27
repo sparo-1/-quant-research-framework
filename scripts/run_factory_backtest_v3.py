@@ -29,7 +29,7 @@ import pandas as pd, numpy as np
 from collections import defaultdict
 from loguru import logger
 from src.data_fetcher import get_industry_mapping
-from src.factory_detector import compute_monthly_metrics, detect_signals
+from src.factory_detector import build_pit_signal_maps, get_available_signal_month
 from src.config import DAILY_DIR, DATA_DIR
 
 # ═══════════════════════════════════════════════
@@ -238,7 +238,7 @@ def run_backtest(start_date="2013-01-01", end_date="2026-06-06", use_filter=True
     # ── Load factory signals (point-in-time: only past months) ──
     lc = pd.read_parquet(DATA_DIR / "winner_lifecycle.parquet")
     lc.index = pd.to_datetime(lc.index)
-    im = get_industry_mapping()
+    im = get_industry_mapping(strict=True)
     lc['ind'] = lc['code'].map(im).fillna('?')
 
     # Build reverse industry->codes mapping (for --no-winner-gate)
@@ -247,12 +247,7 @@ def run_backtest(start_date="2013-01-01", end_date="2026-06-06", use_filter=True
     for _c, _ind in im.items():
         ind_codes_map[_ind].add(_c)
 
-    monthly = compute_monthly_metrics(lc, im)
-    signals = detect_signals(monthly)
-
-    state_map = {}
-    for _, row in signals.iterrows():
-        state_map.setdefault(row['month'], {})[row['ind']] = row['signal_stage']
+    state_map, signal_available, signals = build_pit_signal_maps(lc, im)
 
     dates = get_trading_dates(start_date, end_date)
     logger.info(f"Factory Backtest v3: {len(dates)} days, filter={use_filter}")
@@ -282,8 +277,9 @@ def run_backtest(start_date="2013-01-01", end_date="2026-06-06", use_filter=True
         # Factory signals: 1-month lag (standard) or 2-month lag (ultra-conservative)
         # 1-month: uses last month's stage. Residual ~10-day edge at month boundary.
         # 2-month: uses 2 months ago. Zero possible look-ahead.
-        prev_month = (today - pd.DateOffset(months=1)).strftime("%Y-%m")
-        ind_stages = state_map.get(prev_month, {})
+        signal_month = get_available_signal_month(today, signal_available)
+        signal_context_month = signal_month or month_str
+        ind_stages = state_map.get(signal_month, {}) if signal_month else {}
 
         # ── Mark-to-market ──
         for code, pos in list(positions.items()):
@@ -361,9 +357,12 @@ def run_backtest(start_date="2013-01-01", end_date="2026-06-06", use_filter=True
 
         # ── Fill slots ──
         eq = current_equity()
-        core_slots = max(0, int(MAX_POSITIONS * 0.6) - len([p for p in positions.values() if p.get('is_slow_burn')]))
-        sat_slots = max(0, MAX_POSITIONS - len(positions) - core_slots)
-        total_slots = core_slots + sat_slots
+        remaining_slots = max(0, MAX_POSITIONS - len(positions))
+        slow_count = len([p for p in positions.values() if p.get('is_slow_burn')])
+        core_capacity = max(0, int(MAX_POSITIONS * 0.6) - slow_count)
+        core_slots = min(remaining_slots, core_capacity)
+        sat_slots = remaining_slots - core_slots
+        total_slots = remaining_slots
 
         if total_slots > 0 and ind_stages:
             trade_stages = {'EXPLOSION','ACTIVE','IGNITION','WARNING'}
@@ -372,7 +371,7 @@ def run_backtest(start_date="2013-01-01", end_date="2026-06-06", use_filter=True
             for ind, stage in ind_stages.items():
                 if stage not in trade_stages: continue
                 if use_filter and stage == 'WARNING':
-                    if not is_genuine_factory(signals, ind, month_str): continue
+                    if not is_genuine_factory(signals, ind, signal_context_month): continue
 
                 # Get candidates based on mode
                 if USE_WINNER_GATE:
@@ -389,7 +388,7 @@ def run_backtest(start_date="2013-01-01", end_date="2026-06-06", use_filter=True
                         if score_data is None: continue
                         stage_wt = STAGE_WEIGHTS.get(stage, 0.3)
                         score_data['score'] += stage_wt * 30
-                        if is_genuine_factory(signals, ind, month_str): score_data['score'] += 40
+                        if is_genuine_factory(signals, ind, signal_context_month): score_data['score'] += 40
                         score_data['ind'] = ind
                         score_data['stage'] = stage
                         candidates.append(score_data)
@@ -401,7 +400,7 @@ def run_backtest(start_date="2013-01-01", end_date="2026-06-06", use_filter=True
                         if score_data is None: continue
                         stage_wt = STAGE_WEIGHTS.get(stage, 0.3)
                         score_data['score'] += stage_wt * 30
-                        if is_genuine_factory(signals, ind, month_str): score_data['score'] += 40
+                        if is_genuine_factory(signals, ind, signal_context_month): score_data['score'] += 40
                         score_data['ind'] = ind
                         score_data['stage'] = stage
                         candidates.append(score_data)
@@ -506,8 +505,11 @@ def run_backtest(start_date="2013-01-01", end_date="2026-06-06", use_filter=True
     out = DATA_DIR.parent / "output"
     eq.to_csv(out / "factory_v3_equity.csv", index=False)
     pd.DataFrame(trade_log).to_csv(out / "factory_v3_trades.csv", index=False)
+    eq_ts = eq.set_index('date')['total_value']
     return {'total_return': total_ret, 'ann_return': ann_ret, 'max_dd': max_dd,
-            'sharpe': sharpe, 'win_rate': win_rate}
+            'sharpe': sharpe, 'win_rate': win_rate, 'equity': eq_ts,
+            'trades': len(trade_log), 'sells': len(sells),
+            'avg_hold': np.mean([t['hold_days'] for t in sells]) if sells else 0}
 
 
 def main():
