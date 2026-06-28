@@ -66,32 +66,163 @@ SIGNAL_STAGES = [
 # Core computation
 # ═══════════════════════════════════════════════
 
-def compute_monthly_metrics(lifecycle_df: pd.DataFrame, industry_map: dict) -> pd.DataFrame:
+def compute_monthly_metrics(
+    lifecycle_df: pd.DataFrame,
+    industry_map: dict,
+    snapshot_date: str | None = None,
+) -> pd.DataFrame:
     """
     Compute monthly industry-level metrics from winner lifecycle data.
+
+    ★ PIT (Point-In-Time) mode:
+      When snapshot_date is provided, all forward-looking fields are capped
+      to what was observable by that date. This eliminates look-ahead bias:
+        - d540_candidates: only counts entries where entry was ≥540 days ago
+        - ret_30d/ret_60d: only uses entries where enough time has passed
+        - peak_return: capped at observable peak up to snapshot_date
 
     Returns DataFrame with columns:
       month, industry, entries, winners, win_rate, d540_candidates,
       med_d30, med_d60, med_peak, unique_codes
     """
+    import pandas as pd
+    import numpy as np
+    from datetime import datetime, timedelta
+
     df = lifecycle_df.copy()
     df.index = pd.to_datetime(df.index)
     df['ind'] = df['code'].map(industry_map).fillna('unknown')
     df['month'] = df.index.to_period('M')
 
+    # ── PIT mode: cap forward-looking fields ──
+    if snapshot_date is not None:
+        snap = pd.Timestamp(snapshot_date)
+        df = df[df.index <= snap].copy()
+        days_arr = [max(0, (snap - idx).days) for idx in df.index]
+        df['_days_elapsed'] = days_arr
+
+        # PIT masking using pandas .where()
+        d10_ok = df['_days_elapsed'] >= 14
+        d540_ok = df['_days_elapsed'] >= 540
+        d30_ok  = df['_days_elapsed'] >= 30
+        d60_ok  = df['_days_elapsed'] >= 60
+        d180_ok = df['_days_elapsed'] >= 180
+
+        df['_pit_winner'] = df['winner_flag'].where(d10_ok, 'PENDING')
+        df['_pit_survival'] = df['survival_days'].where(d540_ok, 0)
+        df['_pit_ret30']   = df['ret_30d'].where(d30_ok, np.nan)
+        df['_pit_ret60']   = df['ret_60d'].where(d60_ok, np.nan)
+        df['_pit_peak']    = df['peak_return'].where(d180_ok, np.nan)
+
+        metrics = df.groupby(['month', 'ind']).agg(
+            entries=('code', 'count'),
+            winners=('_pit_winner', lambda x: (x == 'WINNER').sum()),
+            d540_candidates=('_pit_survival', lambda x: (x >= 540).sum()),
+            med_d30=('_pit_ret30', 'median'),
+            med_d60=('_pit_ret60', 'median'),
+            med_peak=('_pit_peak', 'median'),
+            unique_codes=('code', 'nunique'),
+        ).reset_index()
+    else:
+        # Original mode (full data, for live use where future IS known)
+        metrics = df.groupby(['month', 'ind']).agg(
+            entries=('code', 'count'),
+            winners=('winner_flag', lambda x: (x == 'WINNER').sum()),
+            d540_candidates=('survival_days', lambda x: (x >= 540).sum()),
+            med_d30=('ret_30d', 'median'),
+            med_d60=('ret_60d', 'median'),
+            med_peak=('peak_return', 'median'),
+            unique_codes=('code', 'nunique'),
+        ).reset_index()
+
+    metrics['win_rate'] = metrics['winners'] / metrics['entries']
+    metrics['month'] = metrics['month'].astype(str)
+    return metrics
+
+
+def compute_pit_monthly_metrics(
+    lifecycle_df: pd.DataFrame,
+    industry_map: dict,
+    availability_lag_days: int = 14,
+) -> pd.DataFrame:
+    """
+    Build monthly metrics as they would have been known near each month-end.
+
+    Each entry month gets its own snapshot date: month_end + availability_lag_days.
+    This avoids rebuilding all historical months using the final backtest end date.
+    """
+    df = lifecycle_df.copy()
+    df.index = pd.to_datetime(df.index)
+    df = df.sort_index()
+    df['ind'] = df['code'].map(industry_map).fillna('unknown')
+    df['month_period'] = df.index.to_period('M')
+    df['month'] = df['month_period'].astype(str)
+    month_end = df['month_period'].dt.to_timestamp(how='end').dt.normalize()
+    df['_signal_available_date'] = month_end + pd.to_timedelta(availability_lag_days, unit='D')
+    df['_days_elapsed'] = (df['_signal_available_date'] - df.index).dt.days.clip(lower=0)
+
+    d10_ok = df['_days_elapsed'] >= 14
+    d540_ok = df['_days_elapsed'] >= 540
+    d30_ok = df['_days_elapsed'] >= 30
+    d60_ok = df['_days_elapsed'] >= 60
+    d180_ok = df['_days_elapsed'] >= 180
+
+    df['_pit_winner'] = df['winner_flag'].where(d10_ok, 'PENDING')
+    df['_pit_survival'] = df['survival_days'].where(d540_ok, 0)
+    df['_pit_ret30'] = df['ret_30d'].where(d30_ok, np.nan)
+    df['_pit_ret60'] = df['ret_60d'].where(d60_ok, np.nan)
+    df['_pit_peak'] = df['peak_return'].where(d180_ok, np.nan)
+
     metrics = df.groupby(['month', 'ind']).agg(
         entries=('code', 'count'),
-        winners=('winner_flag', lambda x: (x == 'WINNER').sum()),
-        d540_candidates=('survival_days', lambda x: (x >= 540).sum()),
-        med_d30=('ret_30d', 'median'),
-        med_d60=('ret_60d', 'median'),
-        med_peak=('peak_return', 'median'),
+        winners=('_pit_winner', lambda x: (x == 'WINNER').sum()),
+        d540_candidates=('_pit_survival', lambda x: (x >= 540).sum()),
+        med_d30=('_pit_ret30', 'median'),
+        med_d60=('_pit_ret60', 'median'),
+        med_peak=('_pit_peak', 'median'),
         unique_codes=('code', 'nunique'),
+        signal_available_date=('_signal_available_date', 'max'),
     ).reset_index()
 
     metrics['win_rate'] = metrics['winners'] / metrics['entries']
     metrics['month'] = metrics['month'].astype(str)
     return metrics
+
+
+def build_pit_signal_maps(
+    lifecycle_df: pd.DataFrame,
+    industry_map: dict,
+    availability_lag_days: int = 14,
+    params: dict | None = None,
+) -> tuple[dict[str, dict[str, str]], dict[str, pd.Timestamp], pd.DataFrame]:
+    """Return state map, month availability map, and PIT signal table."""
+    monthly = compute_pit_monthly_metrics(
+        lifecycle_df,
+        industry_map,
+        availability_lag_days=availability_lag_days,
+    )
+    available = monthly.groupby('month')['signal_available_date'].max().to_dict()
+    signals = detect_signals(monthly, params=params)
+
+    state_map: dict[str, dict[str, str]] = {}
+    for _, row in signals.iterrows():
+        state_map.setdefault(row['month'], {})[row['ind']] = row['signal_stage']
+    return state_map, available, signals
+
+
+def get_available_signal_month(
+    today: pd.Timestamp,
+    available_by_month: dict[str, pd.Timestamp],
+    preferred_lag_months: int = 1,
+    max_lag_months: int = 24,
+) -> str | None:
+    """Pick the freshest signal month whose availability date is not after today."""
+    for lag in range(preferred_lag_months, max_lag_months + 1):
+        month = (today - pd.DateOffset(months=lag)).strftime("%Y-%m")
+        available = available_by_month.get(month)
+        if available is not None and pd.Timestamp(available) <= today:
+            return month
+    return None
 
 
 def detect_signals(

@@ -377,32 +377,63 @@ class StateManager:
         self.update_section("decisions", decisions)
 
     def _recalc_risk(self):
-        """根据全状态重新计算综合风险"""
+        """
+        重新计算市场/主线风险（不含数据源故障）。
+
+        ★ V7 Degraded Mode:
+        数据源故障不再直接推高风险评分 — 它通过 operating_mode 控制仓位上限。
+        市场风险（regime/theme）和基础设施风险（data health）是两条独立轴。
+        """
+        from src.degraded_mode import compute_staleness_decay
+
         risk = self.get("risk")
         market = self.get("market_state")
         theme = self.get("theme")
         health = self.get("system_health")
+        state = self.load()
 
-        risk_score = 0
+        # ── 过期信号衰减 ──
+        # 如果 breadth/leader 数据超过 5 天未更新，权重按线性衰减
+        decay = compute_staleness_decay(state, max_fresh_days=5)
+
+        risk_score = 0.0
+        risk_detail = {}
 
         # 市场择时风险
         if market.get("regime") == "down":
             risk_score += 2
+            risk_detail["market_regime"] = "down(+2)"
         elif market.get("regime") == "range":
             risk_score += 1
+            risk_detail["market_regime"] = "range(+1)"
+        else:
+            risk_detail["market_regime"] = "ok"
 
-        # 主线健康度风险
+        # 主线健康度风险（带衰减）
         if theme.get("leader_exhaustion", {}).get("any_red"):
-            risk_score += 2
+            decayed = round(2 * decay, 1)
+            risk_score += decayed
+            risk_detail["leader_exhaustion"] = f"red×{decay:.1f}(decay={decay:.0%})"
+        else:
+            risk_detail["leader_exhaustion"] = "ok"
+
         if theme.get("breadth_trend") == "contracting":
-            risk_score += 2
+            decayed = round(2 * decay, 1)
+            risk_score += decayed
+            risk_detail["breadth"] = f"contracting×{decay:.1f}(decay={decay:.0%})"
+        elif theme.get("breadth_trend") == "expanding":
+            risk_detail["breadth"] = "expanding"
+        else:
+            risk_detail["breadth"] = "unknown"
 
-        # 系统健康风险
-        down_sources = sum(1 for v in health.values()
-                          if v == "down" and isinstance(v, str))
-        risk_score += down_sources
+        # ── 数据源状态（不计入风险分，单独报告）──
+        # 只统计三个主数据源: eastmoney / sina / ifind
+        down_sources = sum(1 for k in ("eastmoney", "sina", "ifind")
+                          if health.get(k, "unknown") == "down")
+        risk_detail["data_sources_down"] = down_sources
+        risk_detail["staleness_decay"] = decay
 
-        # 定级
+        # ── 定级（仅基于市场风险，不含数据源）──
         if risk_score >= 5:
             risk["overall"] = "critical"
             risk["mode"] = "emergency"
@@ -420,23 +451,29 @@ class StateManager:
             risk["mode"] = "normal"
             risk["position_override"] = None
 
+        risk["_detail"] = risk_detail  # 可审计的风险分解
         self.update_section("risk", risk)
 
-        # risk 变了 → 重算权威暴露度
+        # ── 更新运行模式 + 重算暴露度 ──
+        from src.degraded_mode import update_operating_mode_in_state
+        update_operating_mode_in_state(self)
         self.compute_allowed_exposure()
 
     def compute_allowed_exposure(self) -> float:
         """
-        ★ Risk Veto Hierarchy — 系统权威暴露度
+        ★ Risk Veto Hierarchy — 系统权威暴露度（V7: 四层约束）
 
-        三层约束取最小值，risk 永远拥有否决权:
-          allowed_exposure = min(regime_exposure, risk_cap, drawdown_cap)
+        四层约束取最小值:
+          allowed_exposure = min(regime_exposure, risk_cap, drawdown_cap, data_tier_cap)
 
-        这解决了 "drift=improving + risk=high 系统该听谁的" 这个核心矛盾:
-          - regime 说 "市场在改善，可以 50%"
-          - risk 说 "龙头衰竭+risk=high，最多 20%"
-          - drawdown 说 "回撤还没触发，不限制"
-          → 结果: min(0.50, 0.20, 1.00) = 0.20 ← risk 成功否决 regime
+        V7 新增 data_tier_cap:
+          - Full: 1.00 (不限制)
+          - Degraded: 0.80 (数据部分离线，留 80% 上限)
+          - Emergency: 0.10 (数据全面瘫痪，只保命)
+
+        这解决了 "EastMoney down → emergency → 10%仓位" 的误判:
+          - 旧逻辑: 数据源故障 = 风险分 +1 → emergency → 10%
+          - 新逻辑: 数据源故障 → degraded mode → 80% 上限, 风险模式独立判断
         """
         state = self.load()
         regime = state.get("regime_state", {})
@@ -445,29 +482,31 @@ class StateManager:
         regime_exposure = regime.get("exposure_scale", 0.50)
 
         # ── P1-5: Exposure Velocity Modifier ──
-        # Adjust regime exposure based on lifecycle field deltas.
-        # Improving structure → slight boost. Deteriorating → slight cut.
-        # Capped at ±15% of regime_exposure.
         velocity = (
             state.get("lifecycle_fields", {})
             .get("exposure_velocity", {})
             .get("velocity_modifier", 0.0)
         )
         adjusted_regime = regime_exposure * (1.0 + velocity)
-        adjusted_regime = max(0.05, min(1.0, adjusted_regime))  # floor 5%, ceiling 100%
+        adjusted_regime = max(0.05, min(1.0, adjusted_regime))
 
         # risk.position_override 是上限，None = 不限制 (= 1.0)
         risk_pos = risk.get("position_override")
         risk_cap = float(risk_pos) if risk_pos is not None else 1.00
 
-        # drawdown_cap 来自回撤控制(2.2):
-        #   normal=1.00  yellow=0.70  red=0.50  survival=0.30
+        # drawdown_cap
         dd_status = state.get("drawdown_status", {})
         dd_tier = dd_status.get("tier", "normal")
         dd_cap_map = {"normal": 1.00, "yellow": 0.70, "red": 0.50, "survival": 0.30}
         drawdown_cap = dd_cap_map.get(dd_tier, 1.00)
 
-        effective = min(adjusted_regime, risk_cap, drawdown_cap)
+        # ── V7: Data Tier Cap（新增）──
+        op_mode = state.get("operating_mode", {})
+        op_tier = op_mode.get("mode", "degraded")  # 默认为 degraded
+        from src.degraded_mode import get_data_tier_cap
+        data_tier_cap = get_data_tier_cap(op_tier)
+
+        effective = min(adjusted_regime, risk_cap, drawdown_cap, data_tier_cap)
 
         breakdown = {
             "regime_exposure": regime_exposure,
@@ -475,15 +514,18 @@ class StateManager:
             "adjusted_regime": round(adjusted_regime, 4),
             "risk_cap": risk_cap,
             "drawdown_cap": drawdown_cap,
+            "data_tier_cap": data_tier_cap,       # V7 新增
+            "operating_mode": op_tier,             # V7 新增
             "effective": effective,
         }
 
-        self.update("allowed_exposure_breakdown", "", breakdown)
-        self.update_section("allowed_exposure", effective)  # scalar section, not dict
+        self.update_section("allowed_exposure_breakdown", breakdown)
+        self.update_section("allowed_exposure", effective)
 
         logger.info(
             f"AllowedExposure: min({adjusted_regime:.0%}(regime{velocity:+.0%}), "
-            f"risk={risk_cap:.0%}, dd={drawdown_cap:.0%}) = {effective:.0%}"
+            f"risk={risk_cap:.0%}, dd={drawdown_cap:.0%}, data={data_tier_cap:.0%}({op_tier})) "
+            f"= {effective:.0%}"
         )
 
         return effective
@@ -806,10 +848,15 @@ class StateManager:
         degraded = [k for k, v in h.items() if v == "down" and isinstance(v, str)]
         if degraded:
             parts.append(f"degraded={','.join(degraded)}")
+        # V7: operating mode
+        op = state.get("operating_mode", {})
+        if op:
+            parts.append(f"opmode={op.get('mode','?')}")
         return " | ".join(parts)
 
     def print_brief(self):
         """打印简洁状态面板"""
+        from src.degraded_mode import get_data_tier_cap
         state = self.load()
         m = state["market_state"]
         rs = state.get("regime_state", {})
@@ -827,9 +874,10 @@ class StateManager:
         ae = state.get("allowed_exposure", 0)
         ae_break = state.get("allowed_exposure_breakdown", {})
         print(f"  ★ Allowed Exposure: {ae:.0%}  "
-              f"= min(regime={ae_break.get('regime_exposure',0):.0%}, "
+              f"= min(regime={ae_break.get('adjusted_regime',ae_break.get('regime_exposure',0)):.0%}, "
               f"risk={ae_break.get('risk_cap',1):.0%}, "
-              f"dd={ae_break.get('drawdown_cap',1):.0%})")
+              f"dd={ae_break.get('drawdown_cap',1):.0%}, "
+              f"data={ae_break.get('data_tier_cap',1):.0%})")
         print(f"  Market:  regime={m['regime']} score={m['composite_score']:.0f} position={m['position_pct']:.0%}")
         if rs:
             d = rs.get("drift_direction", "stable")
@@ -851,6 +899,21 @@ class StateManager:
             for w in r["warnings"][-3:]:
                 print(f"           warn: {w}")
         print(f"  Health:  em={h.get('eastmoney','?')} ifind={h.get('ifind','?')} quote={h.get('quote_stream','?')}")
+        # V7: Operating mode display
+        op = state.get("operating_mode", {})
+        if op:
+            mode_icon = {"full": "[FULL]", "degraded": "[DEGRADED]", "emergency": "[EMERG]"}.get(op.get("mode", ""), "[?]")
+            print(f"  OpMode:  {mode_icon} {op.get('mode','?').upper()} "
+                  f"| sources: {op.get('healthy_sources','?')}/3 "
+                  f"| data: {op.get('days_stale','?')}d stale "
+                  f"| cap: {get_data_tier_cap(op.get('mode','degraded')):.0%} "
+                  f"({op.get('reason','')[:60]})")
+        # Risk detail (V7)
+        risk_detail = r.get("_detail", {})
+        if risk_detail:
+            decay = risk_detail.get("staleness_decay", 1.0)
+            if decay < 1.0:
+                print(f"           signal_decay={decay:.0%} (stale data, risk signals dampened)")
         if state["decisions"].get("auto_actions"):
             print(f"  Actions:")
             for a in state["decisions"]["auto_actions"][-3:]:
@@ -940,7 +1003,7 @@ def run_health_check(timeout: float = 15.0):
                 em = "degraded"
             if sina == "unknown":
                 sina = "degraded"
-            if ind == "unknown":
+            if ifind == "unknown":
                 ifind = "degraded"
         finally:
             signal.alarm(0)
@@ -981,6 +1044,13 @@ def run_health_check(timeout: float = 15.0):
 
     dl = check_data_layer(em, sina, ifind)
     logger.info(f"Health: em={em}, sina={sina}, ifind={ifind}, data_layer={dl}")
+    sm.update_system_health(
+        eastmoney=em,
+        sina=sina,
+        ifind=ifind,
+        quote_stream=em,
+        data_layer=dl,
+    )
     return em, sina, ifind
 
 

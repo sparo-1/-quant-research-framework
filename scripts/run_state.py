@@ -29,11 +29,11 @@ def cmd_show():
 def cmd_health():
     """健康检查"""
     print("Running health check...")
-    em, ifind = run_health_check()
+    em, sina, ifind = run_health_check()
     sm = get_state()
     print(f"  EastMoney: {em}")
+    print(f"  Sina:      {sina}")
     print(f"  iFinD:     {ifind}")
-    print(f"  Quote:     {em}  (same as EastMoney)")
     sm.print_brief()
 
 
@@ -65,6 +65,7 @@ def cmd_sync():
     # Market timing
     print("Running market timing...")
     try:
+        sm = get_state()
         from src.market_timing import compute_market_timing, _load_csi500
         from src.cache_manager import CacheManager
         from src.config import DATA_DIR as _DATA_DIR
@@ -132,7 +133,12 @@ def cmd_sync():
     # Health check
     run_health_check()
 
+    # V7: Recalculate risk with Degraded Mode logic
     sm = get_state()
+    try:
+        sm._recalc_risk()
+    except Exception as e:
+        print(f"  Risk recalc failed: {e}")
     sm.print_brief()
 
 
